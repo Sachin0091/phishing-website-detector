@@ -8,9 +8,9 @@ Only checks pages you have permission to access. This is a heuristic
 educational tool, not a substitute for a real threat-intel feed.
 """
 import argparse
+import http.client
 import re
 import sys
-import urllib.error
 import urllib.request
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlparse
@@ -21,7 +21,28 @@ BRAND_KEYWORDS = [
     "outlook", "office365", "icloud",
 ]
 
+# Real sites whose domain does not contain the brand name.
+BRAND_DOMAINS = {
+    "outlook": {"live.com", "microsoft.com"},
+    "office365": {"office.com", "microsoft.com", "microsoftonline.com"},
+    "microsoft": {"live.com", "office.com", "microsoftonline.com"},
+}
+
 IPV4_RE = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
+
+
+def is_brand_host(host: str, brand: str) -> bool:
+    """True only if the brand owns the domain, so paypal.evil.com does not count."""
+    labels = host.rstrip(".").split(".")
+    # Treat co.uk, com.au and similar as one suffix.
+    suffix = 2 if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in {"co", "com", "org", "net", "ac", "gov"} else 1
+    owner = labels[-suffix - 1] if len(labels) > suffix else ""
+    return owner == brand or ".".join(labels[-suffix - 1:]) in BRAND_DOMAINS.get(brand, ())
+
+
+def printable(text: str) -> str:
+    """Drop control characters, so a scanned page cannot send escape codes to the terminal."""
+    return "".join(c if c.isprintable() else " " for c in text)
 
 
 class PageParser(HTMLParser):
@@ -36,8 +57,9 @@ class PageParser(HTMLParser):
         self._in_title = False
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+        attrs = {name: value or "" for name, value in attrs}  # <input type> gives None
         if tag == "form":
+            self.end_form()
             self._current_form_action = attrs.get("action", "")
             self._current_form_has_password = False
         elif tag == "input" and self._current_form_action is not None:
@@ -48,10 +70,14 @@ class PageParser(HTMLParser):
         elif tag == "title":
             self._in_title = True
 
-    def handle_endtag(self, tag):
-        if tag == "form" and self._current_form_action is not None:
+    def end_form(self):
+        if self._current_form_action is not None:
             self.forms.append((self._current_form_action, self._current_form_has_password))
             self._current_form_action = None
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.end_form()
         elif tag == "title":
             self._in_title = False
 
@@ -75,9 +101,10 @@ def analyze(url: str, html: str) -> tuple[int, list[str]]:
 
     parser = PageParser()
     parser.feed(html)
+    parser.end_form()  # browsers submit a form even if </form> is missing
 
     for keyword in BRAND_KEYWORDS:
-        if keyword in html.lower() and keyword not in host.replace(".", ""):
+        if keyword in html.lower() and not is_brand_host(host, keyword):
             score += 2
             issues.append(f"Page content mentions brand '{keyword}' but domain ({host}) doesn't match it.")
             break  # one hit is enough signal
@@ -87,7 +114,10 @@ def analyze(url: str, html: str) -> tuple[int, list[str]]:
             continue
         if not action:
             continue
-        action_host = urlparse(urljoin(url, action)).hostname
+        try:
+            action_host = urlparse(urljoin(url, action)).hostname
+        except ValueError:  # malformed address, which a browser would not submit to
+            continue
         if action_host and action_host != host:
             score += 4
             issues.append(f"Password form submits to a DIFFERENT domain: {action_host}")
@@ -105,9 +135,8 @@ def analyze(url: str, html: str) -> tuple[int, list[str]]:
         score += 2
         issues.append("Site is hosted directly on an IP address rather than a domain name.")
 
-    if parser.title and any(b in parser.title.lower() for b in BRAND_KEYWORDS) and not any(
-        b in host for b in BRAND_KEYWORDS
-    ):
+    title_brands = [b for b in BRAND_KEYWORDS if b in parser.title.lower()]
+    if title_brands and not any(is_brand_host(host, b) for b in title_brands):
         score += 1
         issues.append(f"Page title ('{parser.title.strip()}') references a brand not present in the domain.")
 
@@ -133,18 +162,18 @@ def main():
 
     try:
         final_url, html = fetch(url)
-    except (urllib.error.URLError, TimeoutError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         print(f"Error: could not fetch page ({e})", file=sys.stderr)
         sys.exit(1)
 
     score, issues = analyze(final_url, html)
-    print(f"URL: {final_url}")
+    print(f"URL: {printable(final_url)}")
     print(f"Rating: {rating(score)}  (risk score: {score})\n")
 
     if issues:
         print("Indicators found:")
         for issue in issues:
-            print(f"  - {issue}")
+            print(f"  - {printable(issue)}")
     else:
         print("No phishing indicators detected in page content.")
 
