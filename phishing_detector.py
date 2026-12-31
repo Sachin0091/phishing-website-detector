@@ -94,6 +94,40 @@ def fetch(url: str, timeout: float = 6.0) -> tuple[str, str]:
         return final_url, body
 
 
+def password_form_hosts(url: str, forms: list[tuple[str, bool]]) -> list[str]:
+    """Hosts that receive a password from this page."""
+    hosts = []
+    for action, has_password in forms:
+        if not has_password or not action:
+            continue
+        try:
+            host = urlparse(urljoin(url, action)).hostname
+        except ValueError:  # malformed address, which a browser would not submit to
+            continue
+        if host:
+            hosts.append(host)
+    return hosts
+
+
+def is_hidden(style: str) -> bool:
+    style = style.replace(" ", "").lower()
+    return "display:none" in style or "visibility:hidden" in style
+
+
+def find_other_brand(host: str, html: str) -> str | None:
+    """The first brand the page mentions that does not own the domain."""
+    text = html.lower()
+    for brand in BRAND_KEYWORDS:
+        if brand in text and not is_brand_host(host, brand):
+            return brand
+    return None
+
+
+def title_names_other_brand(host: str, title: str) -> bool:
+    brands = [brand for brand in BRAND_KEYWORDS if brand in title.lower()]
+    return bool(brands) and not any(is_brand_host(host, brand) for brand in brands)
+
+
 def analyze(url: str, html: str) -> tuple[int, list[str]]:
     score = 0
     issues = []
@@ -103,27 +137,18 @@ def analyze(url: str, html: str) -> tuple[int, list[str]]:
     parser.feed(html)
     parser.end_form()  # browsers submit a form even if </form> is missing
 
-    for keyword in BRAND_KEYWORDS:
-        if keyword in html.lower() and not is_brand_host(host, keyword):
-            score += 2
-            issues.append(f"Page content mentions brand '{keyword}' but domain ({host}) doesn't match it.")
-            break  # one hit is enough signal
+    brand = find_other_brand(host, html)
+    if brand:
+        score += 2
+        issues.append(f"Page content mentions brand '{brand}' but domain ({host}) doesn't match it.")
 
-    for action, has_password in parser.forms:
-        if not has_password:
-            continue
-        if not action:
-            continue
-        try:
-            action_host = urlparse(urljoin(url, action)).hostname
-        except ValueError:  # malformed address, which a browser would not submit to
-            continue
-        if action_host and action_host != host:
+    for form_host in password_form_hosts(url, parser.forms):
+        if form_host != host:
             score += 4
-            issues.append(f"Password form submits to a DIFFERENT domain: {action_host}")
+            issues.append(f"Password form submits to a DIFFERENT domain: {form_host}")
 
     for src, style in parser.iframes:
-        if "display:none" in style.replace(" ", "").lower() or "visibility:hidden" in style.replace(" ", "").lower():
+        if is_hidden(style):
             score += 3
             issues.append(f"Hidden iframe found (src={src or 'inline'}) — often used to load malicious content invisibly.")
 
@@ -135,8 +160,7 @@ def analyze(url: str, html: str) -> tuple[int, list[str]]:
         score += 2
         issues.append("Site is hosted directly on an IP address rather than a domain name.")
 
-    title_brands = [b for b in BRAND_KEYWORDS if b in parser.title.lower()]
-    if title_brands and not any(is_brand_host(host, b) for b in title_brands):
+    if title_names_other_brand(host, parser.title):
         score += 1
         issues.append(f"Page title ('{parser.title.strip()}') references a brand not present in the domain.")
 
